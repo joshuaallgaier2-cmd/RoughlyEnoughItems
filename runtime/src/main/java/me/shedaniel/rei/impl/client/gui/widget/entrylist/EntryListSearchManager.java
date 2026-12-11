@@ -34,6 +34,7 @@ import me.shedaniel.rei.api.client.registry.entry.EntryRegistry;
 import me.shedaniel.rei.api.client.search.SearchFilter;
 import me.shedaniel.rei.api.client.view.Views;
 import me.shedaniel.rei.api.common.entry.EntryStack;
+import me.shedaniel.rei.api.common.entry.type.VanillaEntryTypes;
 import me.shedaniel.rei.api.common.util.EntryStacks;
 import me.shedaniel.rei.impl.client.config.collapsible.CollapsibleConfigManager;
 import me.shedaniel.rei.impl.client.search.AsyncSearchManager;
@@ -45,8 +46,11 @@ import me.shedaniel.rei.impl.common.entry.type.collapsed.CollapsedStack;
 import me.shedaniel.rei.impl.common.entry.type.collapsed.CollapsibleEntryRegistryImpl;
 import me.shedaniel.rei.impl.common.util.HNEntryStackWrapper;
 import me.shedaniel.rei.impl.common.util.HashedEntryStackWrapper;
+import dev.architectury.platform.Platform;
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import org.apache.logging.log4j.Level;
 import org.jetbrains.annotations.Nullable;
 
@@ -56,7 +60,17 @@ import java.util.function.Consumer;
 
 public class EntryListSearchManager {
     private static final Comparator<? super HashedEntryStackWrapper> ENTRY_NAME_COMPARER = Comparator.comparing(stack -> stack.unwrap().asFormatStrippedText().getString());
-    // private static final Comparator<? super HashedEntryStackWrapper> ENTRY_GROUP_COMPARER = VersionAdapter.INSTANCE.getEntryGroupComparator();
+    private static final Comparator<? super HashedEntryStackWrapper> ENTRY_GROUP_COMPARER = Comparator.comparingInt(EntryListSearchManager::getEntryGroupOrder);
+
+    /**
+     * Creative tab index per item, built from the same tab collection the entries are
+     * registered from. {@code null} when it cannot be loaded, in which case group ordering
+     * degrades to the registry order instead of sorting everything equally.
+     */
+    @Nullable
+    private static Map<Item, Integer> creativeTabOrders;
+
+    private static final Object CREATIVE_TAB_LOCK = new Object();
     
     public static final EntryListSearchManager INSTANCE = new EntryListSearchManager();
     
@@ -95,17 +109,58 @@ public class EntryListSearchManager {
         }
     }
     
+    private static int getEntryGroupOrder(HashedEntryStackWrapper wrapper) {
+        EntryStack<?> stack = wrapper.unwrap();
+        if (stack.getType() != VanillaEntryTypes.ITEM) return Integer.MAX_VALUE;
+        Map<Item, Integer> orders = getCreativeTabOrders();
+        if (orders == null) return Integer.MAX_VALUE;
+        Integer order = orders.get(stack.<ItemStack>castValue().getItem());
+        return order == null ? Integer.MAX_VALUE : order;
+    }
+
+    @Nullable
+    private static Map<Item, Integer> getCreativeTabOrders() {
+        if (creativeTabOrders == null) {
+            synchronized (CREATIVE_TAB_LOCK) {
+                if (creativeTabOrders == null) creativeTabOrders = loadCreativeTabOrders();
+            }
+        }
+        return creativeTabOrders;
+    }
+
+    @Nullable
+    private static Map<Item, Integer> loadCreativeTabOrders() {
+        Map<Item, Integer> orders = new HashMap<>();
+        try {
+            Class<?> collector = Class.forName(Platform.isNeoForge()
+                    ? "me.shedaniel.rei.impl.client.forge.CreativeModeTabCollectorImpl"
+                    : "me.shedaniel.rei.impl.client.fabric.CreativeModeTabCollectorImpl");
+            Map<?, ?> tabs = (Map<?, ?>) collector.getMethod("collectTabs").invoke(null);
+            int index = 0;
+            for (Object entry : tabs.entrySet()) {
+                for (Object stack : (Collection<?>) ((Map.Entry<?, ?>) entry).getValue()) {
+                    ItemStack itemStack = (ItemStack) stack;
+                    orders.putIfAbsent(itemStack.getItem(), index++);
+                }
+            }
+        } catch (Throwable throwable) {
+            InternalLogger.getInstance().error("Failed to load creative tab ordering, falling back to registry order", throwable);
+            return null;
+        }
+        return orders;
+    }
+
     private List<HashedEntryStackWrapper> copyAndOrder(List<HashedEntryStackWrapper> list) {
         list = new ArrayList<>(list);
         EntryPanelOrdering ordering = ConfigObject.getInstance().getItemListOrdering();
         if (ordering == EntryPanelOrdering.NAME)
             list.sort(ENTRY_NAME_COMPARER);
-        // if (ordering == EntryPanelOrdering.GROUPS)
-            // list.sort(ENTRY_GROUP_COMPARER);
+        if (ordering == EntryPanelOrdering.GROUPS)
+            list.sort(ENTRY_GROUP_COMPARER);
         if (!ConfigObject.getInstance().isItemListAscending()) {
             Collections.reverse(list);
         }
-        
+
         return list;
     }
     
